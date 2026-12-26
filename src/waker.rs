@@ -96,6 +96,7 @@ impl DiatomicWaker {
     ///
     /// This automatically unregisters any waker that may have been previously
     /// registered.
+    #[inline]
     pub fn notify(&self) {
         // Transitions: see `try_lock` and `try_unlock`.
 
@@ -136,6 +137,7 @@ impl DiatomicWaker {
     ///
     /// The `register`, `unregister` and `wait_until` methods cannot be used
     /// concurrently from multiple threads.
+    #[inline]
     pub unsafe fn register(&self, waker: &Waker) {
         // Transitions if the new waker is the same as the one currently stored.
         //
@@ -166,7 +168,7 @@ impl DiatomicWaker {
         // Compute the index of the waker that was most recently updated. Note
         // that the value of `recent_idx` as computed below remains correct even
         // if the state is stale since only this thread can store new wakers.
-        let mut idx = state & INDEX;
+        let idx = state & INDEX;
         let recent_idx = if state & UPDATE == 0 {
             idx
         } else {
@@ -201,6 +203,19 @@ impl DiatomicWaker {
 
             return;
         }
+
+        self.register_slow(state, waker);
+    }
+
+    /// Cold path for storing a new or changed waker into the redundant slot.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`register`](Self::register).
+    #[cold]
+    #[inline(never)]
+    unsafe fn register_slow(&self, state: usize, waker: &Waker) {
+        let mut idx = state & INDEX;
 
         // The waker needs to be stored in the redundant slot.
         //
@@ -263,12 +278,20 @@ impl DiatomicWaker {
     ///
     /// The `register`, `unregister` and `wait_until` methods cannot be used
     /// concurrently from multiple threads.
+    #[inline]
     pub unsafe fn unregister(&self) {
         // Transitions:
         //
         // |  N  L  R  U  I  |  N  L  R  U  I  |
         // |-----------------|-----------------|
         // |  n  l  r  u  i  |  0  l  0  u  i  |
+
+        // Fast path: only the sink can set `REGISTERED`, and `NOTIFICATION`
+        // implies `REGISTERED`. If neither bit is set, no concurrent notifier
+        // can set them, so the atomic RMW can be skipped.
+        if self.state.load(Ordering::Relaxed) & (REGISTERED | NOTIFICATION) == 0 {
+            return;
+        }
 
         // Modify the state. Note that the waker is not dropped: caching it can
         // avoid a waker drop/cloning cycle (typically, 2 RMWs) in the frequent
